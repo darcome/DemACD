@@ -3170,7 +3170,7 @@
         height: frame.height,
         field: this.field,
         time: frame.time,
-        deviceRotation: window.arucoDeviceRotation ? window.arucoDeviceRotation.current() : null
+        deviceRotation: window.arucoDeviceRotation ? window.arucoDeviceRotation.at(frame.time) : null
       });
       this.lastArResult = res;
 
@@ -3178,7 +3178,8 @@
         res.camera,
         frame.width,
         frame.height,
-        tracker.verticalFov(frame.width, frame.height)
+        // The focal length this pose was solved with; the tracker may have just measured a better one
+        2 * Math.atan(frame.height / 2 / res.intrinsics.f)
       );
       this._setArStatus(res, frame.width);
     }

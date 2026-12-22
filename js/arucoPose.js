@@ -5,9 +5,12 @@
  * field, so the 3D course can be drawn on top of the video.
  *
  * What is trusted and what is not:
- *  - TRUSTED: where the CENTER of each marker sits on the field (the 8 perimeter points) and how the
- *    markers are placed: either lying flat on the ground, or standing upright on a pedestal with their
- *    center at a known height.
+ *  - TRUSTED: how the markers are placed: either lying flat on the ground, or standing upright on a
+ *    pedestal with their center at a known height.
+ *  - NEARLY TRUSTED: where the CENTER of each marker sits on the field (the 8 perimeter points). Nobody lays
+ *    them out to the centimeter, and every group of markers would then give a slightly different pose: the
+ *    course would jump whenever a marker enters or leaves the view. So the small error of each marker (at
+ *    most 2% of the field) is estimated too, once several are seen together.
  *  - NOT TRUSTED: the angle of each marker (how a flat marker is turned on the ground / which way an
  *    upright marker faces) and the printed marker size. As soon as two or more markers are visible both
  *    are estimated from the image (and remembered), so a marker placed a few degrees off - or a
@@ -19,7 +22,10 @@
  *  1. IPPE on individual markers gives starting poses (a planar square always has two, the "tilt flip").
  *  2. Each start is refined by Levenberg-Marquardt on the pixel reprojection error of every visible corner.
  *  3. The best fit wins; near-ties are resolved by "the camera is not upside down" and by continuity.
- *  4. The result is smoothed around the visible markers, so they stay locked on screen.
+ *  4. The displayed pose comes from a motion filter (PoseFilter): the previous pose and speed are carried
+ *     forward and corrected with the corners of this frame, each direction only as much as those corners
+ *     really determine it. What the image shows well is followed at once, what it shows badly (e.g. the
+ *     tilt of a single far marker) is held steady. Steps 1-3 start the filter and catch it when it is lost.
  *  5. When no marker is visible the pose is held; if the device has an orientation sensor that was verified
  *     against the markers, the hold keeps following the camera rotation.
  *
@@ -260,18 +266,20 @@
     for (let k = 0; k < obs.length; k++) {
       const o = obs[k];
       const cs = Math.cos(st.yaws[k]) * half, sn = Math.sin(st.yaws[k]) * half;
+      // st.shift: how far each marker center is off its expected place [x0, y0, x1, y1, ...]
+      const cX = o.c[0] + (st.shift ? st.shift[k * 2] : 0), cY = o.c[1] + (st.shift ? st.shift[k * 2 + 1] : 0);
       for (let j = 0; j < 4; j++) {
         const sx = CORNER_SIGNS[j][0], sy = CORNER_SIGNS[j][1];
         let X, Y, Z;
         if (upright) {
           // Standing marker facing the direction of its angle: its right edge is horizontal, its top is up
-          X = o.c[0] - sn * sx;
-          Y = o.c[1] + cs * sx;
+          X = cX - sn * sx;
+          Y = cY + cs * sx;
           Z = o.c[2] + half * sy;
         } else {
           // Marker lying on the ground, turned by its angle
-          X = o.c[0] + cs * sx - sn * sy;
-          Y = o.c[1] + sn * sx + cs * sy;
+          X = cX + cs * sx - sn * sy;
+          Y = cY + sn * sx + cs * sy;
           Z = o.c[2];
         }
         const z = R[6] * X + R[7] * Y + R[8] * Z + t[2];
@@ -453,6 +461,234 @@
   }
 
   // ---------------------------------------------------------------------------------------------
+  // Motion filter
+  // ---------------------------------------------------------------------------------------------
+  /** Inverse of a symmetric positive definite matrix (array of rows); null when singular. */
+  function invSym(A) {
+    const n = A.length;
+    const sc = A.map((row, i) => 1 / Math.sqrt(Math.max(row[i], 1e-300)));
+    const S = A.map((row, i) => row.map((v, j) => v * sc[i] * sc[j]));
+    const out = A.map(() => new Array(n));
+    for (let j = 0; j < n; j++) {
+      const e = new Array(n).fill(0);
+      e[j] = 1;
+      const x = solveLinear(S, e);
+      if (!x) return null;
+      for (let i = 0; i < n; i++) out[i][j] = x[i] * sc[i] * sc[j];
+    }
+    return out;
+  }
+
+  function matMul(A, B) {
+    return A.map(row => B[0].map((_, j) => {
+      let v = 0;
+      for (let k = 0; k < row.length; k++) v += row[k] * B[k][j];
+      return v;
+    }));
+  }
+
+  /** Rotation vector of a rotation matrix (inverse of expSO3), for angles below 180 degrees. */
+  function logSO3(R) {
+    const ang = Math.acos(Math.max(-1, Math.min(1, (R[0] + R[4] + R[8] - 1) / 2)));
+    const k = ang < 1e-6 ? 0.5 : ang / (2 * Math.max(1e-9, Math.sin(ang)));
+    return [(R[7] - R[5]) * k, (R[2] - R[6]) * k, (R[3] - R[1]) * k];
+  }
+
+  /**
+   * Kalman filter on the camera pose and its speed.
+   *
+   * State: pose (R, t), turn rate and travel speed, both in the camera's own axes. An error x = [w, u] means
+   * R -> exp(w) R, t -> exp(w) t + u * unit: w turns the camera, u moves it. P is the 12x12 covariance of
+   * [w, u, turn rate, speed]. Lengths are counted in `unit` (half the field) to keep P well scaled.
+   */
+  class PoseFilter {
+    constructor(pose, unit) {
+      this.unit = unit;
+      this.R = pose.R.slice();
+      this.t = pose.t.slice();
+      this.vel = new Array(6).fill(0);
+      this.P = [];
+      for (let i = 0; i < 12; i++) {
+        this.P.push(new Array(12).fill(0));
+        this.P[i][i] = i < 3 ? 0.05 * 0.05 : i < 6 ? 0.1 * 0.1 : 0.3 * 0.3;
+      }
+    }
+
+    _move(x) {
+      const G = expSO3(x);
+      this.R = orthonormalize(mul(G, this.R));
+      const t = mulVec(G, this.t);
+      this.t = [t[0] + x[3] * this.unit, t[1] + x[4] * this.unit, t[2] + x[5] * this.unit];
+    }
+
+    /**
+     * Carries the state dt seconds forward.
+     * @param {number[]|null} G - camera rotation over this time from the orientation sensor, if there is one
+     * @param {{rot:number, pos:number}} accel - how abruptly the camera is expected to move (rad/s^2, units/s^2)
+     */
+    predict(dt, G, accel) {
+      const v = this.vel, P = this.P;
+      const w = G ? logSO3(G) : [v[0] * dt, v[1] * dt, v[2] * dt];
+      this._move([w[0], w[1], w[2], v[3] * dt, v[4] * dt, v[5] * dt]);
+
+      // Speeds die out unless the markers keep confirming them
+      const decay = Math.exp(-dt / PoseFilter.SPEED_MEMORY);
+      for (let i = 0; i < 12; i++) for (let j = 0; j < 6; j++) P[i][j] += dt * P[i][j + 6];
+      for (let i = 0; i < 6; i++) for (let j = 0; j < 12; j++) P[i][j] += dt * P[i + 6][j];
+      for (let i = 0; i < 6; i++) {
+        for (let j = 0; j < 12; j++) { P[i + 6][j] *= decay; P[j][i + 6] *= decay; }
+        v[i] *= decay;
+      }
+      const TAU = 0.1; // time over which an acceleration lasts
+      for (let i = 0; i < 6; i++) {
+        const q = Math.pow(i < 3 ? accel.rot : accel.pos, 2) * TAU;
+        P[i][i] += q * dt * dt * dt / 3;
+        P[i][i + 6] += q * dt * dt / 2;
+        P[i + 6][i] += q * dt * dt / 2;
+        P[i + 6][i + 6] += q * dt;
+      }
+      if (G) {
+        // The sensor replaces the predicted rotation: small error of its own, unrelated to the old turn rate
+        const e = 0.05 * DEG + 0.1 * Math.hypot(w[0], w[1], w[2]);
+        for (let i = 0; i < 3; i++) {
+          for (let j = 0; j < 12; j++) P[i + 6][j] = P[j][i + 6] = 0;
+          P[i][i] += e * e;
+          P[i + 6][i + 6] = Math.pow(e / Math.max(dt, 0.005), 2);
+          v[i] = w[i] / Math.max(dt, 0.005);
+        }
+      }
+    }
+
+    /**
+     * Corrects the state with the marker corners of one frame.
+     * @param {Object[]} obs - as for residuals(), each with `yaw`
+     * @param {Object} o - { size, yawSigma[], sizeSigma, placeSigma[] (field meters), sigma (corner noise, px),
+     *        freeCost }: what is known about the markers, and the robust cost of the best fit that ignores the past
+     * @returns {number[]|null} how far each marker center seems off [x0, y0, x1, y1, ...] in field meters;
+     *          null when the markers cannot be reconciled with the state
+     */
+    correct(obs, f, model, o) {
+      const n = obs.length, iS = 6 + n + 1, nP = iS + 2 * n;
+      const m = n * 8 + (model.camWeight ? 2 : 0);
+      const iv = 1 / (o.sigma * o.sigma);
+      const at = (x) => {
+        const G = expSO3(x), t = mulVec(G, this.t);
+        return {
+          R: mul(G, this.R),
+          t: [t[0] + x[3] * this.unit, t[1] + x[4] * this.unit, t[2] + x[5] * this.unit],
+          yaws: obs.map((ob, i) => ob.yaw + x[6 + i]),
+          size: o.size * Math.exp(x[6 + n]),
+          shift: x.slice(iS).map(v => v * this.unit)
+        };
+      };
+
+      for (let round = 0; ; round++) {
+        const prior = invSym(this.P.slice(0, 6).map(row => row.slice(0, 6)));
+        if (!prior) return null;
+        const W = [];
+        for (let i = 0; i < nP; i++) {
+          W.push(new Array(nP).fill(0));
+          if (i < 6) for (let j = 0; j < 6; j++) W[i][j] = prior[i][j];
+          else {
+            W[i][i] = 1 / Math.pow(i < 6 + n ? o.yawSigma[i - 6]
+              : i < iS ? o.sizeSigma : o.placeSigma[(i - iS) >> 1] / this.unit, 2);
+          }
+        }
+        const priorCost = (x) => {
+          let c = 0;
+          for (let i = 0; i < nP; i++) for (let j = 0; j < nP; j++) c += x[i] * W[i][j] * x[j];
+          return c;
+        };
+
+        let x = new Array(nP).fill(0);
+        let r = residuals(at(x), obs, f, model);
+        if (!r) return null;
+        let cost = robustCost(r) * iv, H = null, lambda = 1e-6;
+        for (let iter = 0; iter < 8; iter++) {
+          const J = [];
+          for (let p = 0; p < nP; p++) {
+            const xp = x.slice();
+            xp[p] += 1e-6;
+            const rp = residuals(at(xp), obs, f, model);
+            if (!rp) return null;
+            for (let i = 0; i < m; i++) rp[i] = (rp[i] - r[i]) / 1e-6;
+            J.push(rp);
+          }
+          H = [];
+          const g = new Array(nP).fill(0);
+          for (let a = 0; a < nP; a++) {
+            H.push(W[a].slice());
+            for (let b = 0; b < nP; b++) g[a] -= W[a][b] * x[b];
+          }
+          for (let i = 0; i < m; i += 2) {
+            const e = Math.hypot(r[i], r[i + 1]);
+            const w = (e > HUBER_PX ? HUBER_PX / e : 1) * iv;
+            for (let a = 0; a < nP; a++) {
+              g[a] -= w * (J[a][i] * r[i] + J[a][i + 1] * r[i + 1]);
+              for (let b = 0; b < nP; b++) H[a][b] += w * (J[a][i] * J[b][i] + J[a][i + 1] * J[b][i + 1]);
+            }
+          }
+          let accepted = false, gain = 0;
+          for (let attempt = 0; attempt < 6 && !accepted; attempt++) {
+            const d = solveLinear(H.map((row, i) => row.map((v, j) => i === j ? v * (1 + lambda) : v)), g);
+            if (d) {
+              const xc = x.map((v, i) => v + d[i]);
+              const rc = residuals(at(xc), obs, f, model);
+              const cc = rc ? robustCost(rc) * iv + priorCost(xc) : Infinity;
+              if (cc < cost) { gain = cost - cc; cost = cc; x = xc; r = rc; lambda /= 10; accepted = true; }
+            }
+            if (!accepted) lambda = Math.max(lambda * 30, 1e-4);
+          }
+          if (!accepted || gain < 0.01) break;
+        }
+
+        // How much worse than without the past? Much more than noise explains means the camera moved in a
+        // way that was not expected: trust the prediction less and correct again
+        const dof = nP;
+        const excess = Math.min(1e6, (cost - o.freeCost * iv) / dof);
+        if (excess > 2.5 && round < 3) {
+          for (const row of this.P) for (let j = 0; j < 12; j++) row[j] *= excess;
+          continue;
+        }
+
+        // Covariance after the correction. L = information about the pose alone in this frame's corners
+        const Hee = H.slice(6).map(row => row.slice(6));
+        const HeeInv = invSym(Hee);
+        if (!HeeInv) return null;
+        const Hxe = H.slice(0, 6).map(row => row.slice(6));
+        const Hex = H.slice(6).map(row => row.slice(0, 6));
+        const S = matMul(matMul(Hxe, HeeInv), Hex);
+        const L = S.map((row, i) => row.map((v, j) => H[i][j] - prior[i][j] - v));
+        const Pxx = this.P.slice(0, 6).map(row => row.slice(0, 6));
+        const A = matMul(L, Pxx);
+        for (let i = 0; i < 6; i++) A[i][i] += 1;
+        const cols = [];
+        for (let j = 0; j < 6; j++) {
+          const c = solveLinear(A, L.map(row => row[j]));
+          if (!c) return null;
+          cols.push(c);
+        }
+        const M = cols.map((_, i) => cols.map(c => c[i])); // (I + L Pxx)^-1 L
+
+        const Px = this.P.map(row => row.slice(0, 6));
+        const y = prior.map(row => row.reduce((v, p, j) => v + p * x[j], 0));
+        for (let i = 0; i < 6; i++) this.vel[i] += Px[i + 6].reduce((v, p, j) => v + p * y[j], 0);
+        const PM = matMul(Px, M);
+        const next = this.P.map((row, i) => row.map((v, j) => {
+          let c = v;
+          for (let k = 0; k < 6; k++) c -= PM[i][k] * Px[j][k];
+          return c;
+        }));
+        for (let i = 0; i < 12; i++) for (let j = 0; j < 12; j++) this.P[i][j] = (next[i][j] + next[j][i]) / 2;
+        this._move(x);
+        return x.slice(iS).map(v => v * this.unit);
+      }
+    }
+  }
+
+  PoseFilter.SPEED_MEMORY = 2; // seconds
+
+  // ---------------------------------------------------------------------------------------------
   // Device orientation (gyroscope) support
   // ---------------------------------------------------------------------------------------------
   // How the camera axes can sit relative to the device axes (rear or front camera, 4 screen rotations).
@@ -486,8 +722,7 @@
   /** Listens to the browser's device orientation events (phones / tablets). */
   class DeviceRotationSensor {
     constructor() {
-      this._R = null;
-      this._time = 0;
+      this._samples = []; // the last readings { R, time }, oldest first
       this._listening = false;
       this._listen();
     }
@@ -497,8 +732,10 @@
       this._listening = true;
       window.addEventListener('deviceorientation', (e) => {
         if (e.alpha === null || e.beta === null || e.gamma === null) return;
-        this._R = deviceRotationMatrix(e.alpha, e.beta, e.gamma);
-        this._time = performance.now();
+        const now = performance.now();
+        const time = Math.abs(now - e.timeStamp) < 1000 ? e.timeStamp : now;
+        this._samples.push({ R: deviceRotationMatrix(e.alpha, e.beta, e.gamma), time });
+        if (this._samples.length > 60) this._samples.shift();
       }, true);
     }
 
@@ -515,9 +752,19 @@
       return true;
     }
 
-    /** Latest device -> earth rotation, or null when there is no (fresh) sensor data. */
-    current() {
-      return this._R && performance.now() - this._time < 500 ? this._R : null;
+    /**
+     * Device -> earth rotation at a moment in the recent past (performance.now() clock), or null when there
+     * is no fresh sensor data. A video frame is analyzed some time after it was captured: pairing it with
+     * the newest reading would make the course swing ahead of the picture.
+     */
+    at(time) {
+      const list = this._samples;
+      if (!list.length || time - list[list.length - 1].time > 500) return null;
+      let i = list.length - 1;
+      while (i > 0 && list[i].time > time) i--;
+      const a = list[i], b = list[i + 1];
+      if (!b || time <= a.time) return a.R;
+      return slerp(a.R, b.R, (time - a.time) / Math.max(1, b.time - a.time));
     }
   }
 
@@ -538,9 +785,12 @@
       this.cameraHeightMeters = 1.5;   // upright only: expected camera height (soft)
       this.cameraHeightWeight = options.cameraHeightWeight === undefined ? 1.5 : options.cameraHeightWeight; // px per meter off
 
-      // Smoothing: cutoff frequency (Hz) at rest, plus how much it opens up with motion
-      this.rotMinCutoff = 1.0; this.rotBeta = 0.05;  // per deg/s
-      this.posMinCutoff = 2.0; this.posBeta = 0.03;  // per px/s
+      // Motion filter: how abruptly a hand-held camera moves. Lower = steadier, higher = quicker to follow.
+      // Bigger movements are recognized and followed anyway (see PoseFilter.correct).
+      this.rotAccel = 30;    // deg/s^2
+      this.posAccel = 0.5;   // m/s^2
+      this.placeMemory = 0.95; // how much of a learned marker place error is kept per frame
+      this.cornerNoisePx = 0.5; // least corner noise assumed, for a 1280 px wide image
 
       this.autoFov = options.autoFov !== false;      // measure the camera field of view from the markers
 
@@ -550,9 +800,9 @@
 
     /** Forget everything, including what was learned about the markers and the camera. */
     reset() {
-      this.map = { yaw: {}, yawCount: {}, size: null, sizeCount: 0 };
+      this.map = { yaw: {}, yawCount: {}, size: null, sizeCount: 0, shift: {}, shiftCount: {} };
       // Measured from the marker centers: camera focal length and the shape of the marker rectangle
-      this.cal = { focal: [], focalFit: [], focalRatio: null, aspect: [], aspectFor: null, measuredAspect: null };
+      this.cal = { focal: [], focalFit: [], focalRatio: null, focalTarget: null, aspect: [], aspectFor: null, measuredAspect: null };
       this.isLocked = false;
       this._gyro = { prev: null, scores: new Array(CAMERA_MOUNTS.length).fill(0), mount: -1, ref: null };
       this._dropTracking();
@@ -563,14 +813,18 @@
       this.cal.focal = [];
       this.cal.focalFit = [];
       this.cal.focalRatio = null;
+      this.cal.focalTarget = null;
       this.isLocked = false;
       this._gyro = { prev: null, scores: new Array(CAMERA_MOUNTS.length).fill(0), mount: -1, ref: null };
       this._dropTracking();
     }
 
     _dropTracking() {
-      this.pose = null;      // smoothed { R, t }
-      this.raw = null;       // last accepted unsmoothed { R, t }
+      this.pose = null;      // displayed { R, t }
+      this._filter = null;   // PoseFilter behind it
+      this._filterTime = 0;
+      this._seenAt = {};     // when each marker was last detected
+      this._fitRms = null;   // running average of the fit error
       this._lastSolveTime = -Infinity;
       this._jumps = 0;
       this._lastInfo = null;
@@ -643,11 +897,6 @@
       return { f, cx: width / 2, cy: height / 2 };
     }
 
-    /** Vertical field of view (radians) matching intrinsics(), for the 3D camera. */
-    verticalFov(width, height) {
-      return 2 * Math.atan((height / 2) / this.intrinsics(width, height).f);
-    }
-
     /**
      * Process one camera frame.
      * @param {Object} frame
@@ -659,6 +908,7 @@
      */
     update(frame) {
       const time = frame.time;
+      if (!(this.isLocked && this.pose)) this._glideFocal();
       const K = this.intrinsics(frame.width, frame.height);
       const obs = this._buildObservations(frame, K);
       this._frameMaxDim = Math.max(frame.width, frame.height);
@@ -669,36 +919,35 @@
         const L = (frame.field && frame.field.lengthMeters) || 20;
         const fieldKey = `${W}x${L}`;
         if (this.cal.aspectFor && this.cal.aspectFor !== fieldKey) {
+          this.map.shift = {};
+          this.map.shiftCount = {};
           this.cal.aspect = [];
           this.cal.measuredAspect = null;
           this.cal.focalFit = [];
-          if (this.cal.focal.length < 20) this.cal.focalRatio = null;
+          if (this.cal.focal.length < 20) this.cal.focalRatio = this.cal.focalTarget = null;
         }
         this.cal.aspectFor = fieldKey;
         if (this.autoFov) this._calibrate(obs, frame);
       }
 
-      // 1. Predict: carry the pose along with the rotation reported by the orientation sensor
+      // 1. Predict: carry the pose along with the rotation reported by the orientation sensor, or else
+      // with the speed it had
       const G = this._gyroDelta(frame.deviceRotation || null);
-      if (G) {
-        for (const s of [this.pose, this.raw]) {
-          if (!s) continue;
-          s.R = orthonormalize(mul(G, s.R));
-          s.t = mulVec(G, s.t);
-        }
-      }
-
       if (locked) {
+        if (G) this.pose = { R: orthonormalize(mul(G, this.pose.R)), t: mulVec(G, this.pose.t) };
+        this._filter = null; // starts again from the markers after unlocking
         return this._result('locked', obs.length, K);
       }
+      this._predict(G, time);
 
       // 2. Measure
       if (obs.length > 0) {
-        const recent = this.raw && time - this._lastSolveTime < 700;
-        const solved = this._solve(obs, K.f, recent ? this.raw : null);
+        const recent = this.pose && time - this._lastSolveTime < 700;
+        const solved = this._solve(obs, K.f, recent ? this.pose : null);
         if (solved) {
           // A sudden large turn must persist for a few frames before it is believed
-          if (recent && rotAngle(solved.R, this.raw.R) > 25 * DEG && this._jumps < 3) {
+          const jumped = recent && rotAngle(solved.R, this.pose.R) > 25 * DEG;
+          if (jumped && this._jumps < 3) {
             this._jumps++;
             return this._result('holding', obs.length, K);
           }
@@ -707,11 +956,7 @@
           this._learn(obs, solved);
           this._checkGyro(solved.R, frame.deviceRotation || null, time);
 
-          let ax = 0, ay = 0;
-          for (const o of obs) { ax += o.c[0]; ay += o.c[1]; }
-          this._smooth(solved, [ax / obs.length, ay / obs.length, obs[0].c[2]], K.f, time);
-
-          this.raw = { R: solved.R, t: solved.t };
+          this._correct(obs, solved, K.f, recent && !jumped, frame);
           this._lastSolveTime = time;
           this._lastInfo = { rmsPx: solved.rms, keys: obs.map(o => o.key) };
           return this._result('tracking', obs.length, K);
@@ -755,8 +1000,18 @@
       if (!src) return;
       const a = src.slice().sort((x, y) => x - y);
       const m = a[a.length >> 1];
-      // Small changes are not worth a visible jump of the overlay
-      if (!cal.focalRatio || Math.abs(m / cal.focalRatio - 1) > 0.015) cal.focalRatio = m;
+      // Small changes are not worth moving the overlay
+      if (!cal.focalTarget || Math.abs(m / cal.focalTarget - 1) > 0.015) cal.focalTarget = m;
+    }
+
+    /** Moves the focal length in use toward the measured one, gradually so the course does not jump. */
+    _glideFocal() {
+      const cal = this.cal;
+      if (!cal.focalTarget || !this.autoFov) return;
+      if (!this.pose) { cal.focalRatio = cal.focalTarget; return; }
+      const now = 0.5 / Math.tan(this.effectiveFovDegrees * DEG / 2);
+      const step = Math.max(0.999, Math.min(1.001, cal.focalTarget / now));
+      cal.focalRatio = now * step;
     }
 
     /**
@@ -776,13 +1031,16 @@
       }
       if (!(zMin > 0) || zMax / zMin < 1.3) return;
 
-      const fit = refine(chosen, obs, f, true, Object.assign({}, model, { freeFocal: true }), 15);
-      if (!fit || !(fit.rms < 2) || !(fit.rms < chosen.rms)) return;
+      // From the planned marker places: the learned ones already make up for some of a wrong focal length
+      const planned = obs.map(o => Object.assign({}, o, { c: [o.plan[0], o.plan[1], o.c[2]] }));
+      const fixed = refine(chosen, planned, f, true, model);
+      const fit = fixed && refine(fixed, planned, f, true, Object.assign({}, model, { freeFocal: true }), 15);
+      if (!fit || !(fit.rms < 2) || !(fit.rms < fixed.rms)) return;
       const ratio = fit.fs * f / this._frameMaxDim;
       const fov = 2 * Math.atan(0.5 / ratio) / DEG;
       if (fov < 35 || fov > 100) return;
       cal.focalFit.push(ratio);
-      if (cal.focalFit.length > 90) cal.focalFit.shift();
+      if (cal.focalFit.length > 300) cal.focalFit.shift();
       this._updateFocal();
     }
 
@@ -807,7 +1065,7 @@
       const N = [], g = new Array(8).fill(0);
       for (let i = 0; i < 8; i++) N.push(new Array(8).fill(0));
       const rowsOf = (o) => {
-        const X = o.c[0] * ms, Y = o.c[1] * ms, u = (o.px[0] - cx) / s, v = (o.px[1] - cy) / s;
+        const X = o.plan[0] * ms, Y = o.plan[1] * ms, u = (o.px[0] - cx) / s, v = (o.px[1] - cy) / s;
         return [[[X, Y, 1, 0, 0, 0, -u * X, -u * Y], u], [[0, 0, 0, X, Y, 1, -v * X, -v * Y], v]];
       };
       for (const o of obs) {
@@ -824,7 +1082,7 @@
       // The centers must really behave like points of one plane
       let sum = 0;
       for (const o of obs) {
-        const X = o.c[0] * ms, Y = o.c[1] * ms, w = h[6] * X + h[7] * Y + 1;
+        const X = o.plan[0] * ms, Y = o.plan[1] * ms, w = h[6] * X + h[7] * Y + 1;
         if (!(w > 1e-9)) return;
         const du = (h[0] * X + h[1] * Y + h[2]) / w - (o.px[0] - cx) / s;
         const dv = (h[3] * X + h[4] * Y + h[5]) / w - (o.px[1] - cy) / s;
@@ -844,7 +1102,7 @@
         const fov = f2 > 0 ? 2 * Math.atan(1 / Math.sqrt(f2)) / DEG : 0;
         if (fov >= 35 && fov <= 100) {
           cal.focal.push(Math.sqrt(f2) / 2);
-          if (cal.focal.length > 150) cal.focal.shift();
+          if (cal.focal.length > 900) cal.focal.shift();
           this._updateFocal();
         }
       }
@@ -863,7 +1121,7 @@
           cal.aspect = [];
           cal.measuredAspect = null;
           cal.focalFit = [];
-          if (cal.focal.length < 20) cal.focalRatio = null;
+          if (cal.focal.length < 20) cal.focalRatio = cal.focalTarget = null;
         }
         cal.aspect.push(Math.sqrt(q1 / q2) * W / L);
         if (cal.aspect.length > 60) cal.aspect.shift();
@@ -875,6 +1133,7 @@
       const layout = markerLayout(frame.field);
       const upright = this._upright;
       const byKey = new Map();
+      const seenAt = {};
       for (const m of frame.markers || []) {
         if (!m || !layout[m.key] || !m.corners || m.corners.length !== 4) continue;
         let side = 0;
@@ -883,10 +1142,15 @@
           side += Math.hypot(b.x - a.x, b.y - a.y) / 4;
         }
         if (!(side >= this.minMarkerSidePx)) continue;
+        // Patterns in the scene are now and then taken for a marker, in a single frame: while the course is
+        // placed, a marker that was not there a moment ago has to be seen twice before it counts
+        seenAt[m.key] = frame.time;
+        if (this.pose && !(frame.time - this._seenAt[m.key] < 300)) continue;
         const prev = byKey.get(m.key);
         if (prev && prev.side >= side) continue; // same ID twice: keep the bigger one
         const g = layout[m.key];
         const learned = this.map.yaw[m.key];
+        const shift = this.map.shift[m.key] || [0, 0];
         // True image of the marker center: where its diagonals cross (the mean of the corners is not)
         const c = m.corners;
         const d1x = c[2].x - c[0].x, d1y = c[2].y - c[0].y, d2x = c[3].x - c[1].x, d2y = c[3].y - c[1].y;
@@ -895,14 +1159,22 @@
         byKey.set(m.key, {
           key: m.key,
           px: [c[0].x + tt * d1x, c[0].y + tt * d1y],
-          c: [g[0], g[1], upright ? this.markerHeightMeters : 0],
+          plan: g, // where it should be; c = where it seems to be
+          c: [g[0] + shift[0], g[1] + shift[1], upright ? this.markerHeightMeters : 0],
           side,
           img: m.corners.map(p => [(p.x - K.cx) / K.f, (p.y - K.cy) / K.f]),
           // Until measured: a flat marker has its top toward north, an upright one faces the field center
           yaw: learned !== undefined ? learned : (upright ? Math.atan2(-g[1], -g[0]) : 0)
         });
       }
+      Object.assign(this._seenAt, seenAt);
       return Array.from(byKey.values()).sort((a, b) => b.side - a.side);
+    }
+
+    _model() {
+      return this._upright
+        ? { upright: true, camHeight: this.cameraHeightMeters, camWeight: this.cameraHeightWeight }
+        : { upright: false, camWeight: 0 };
     }
 
     // --- Pose from the markers of one frame ---
@@ -920,9 +1192,7 @@
       const upright = this._upright;
       // Upright markers seen head-on say little about the camera's pitch, i.e. its height above the
       // ground. A person holds the camera at about eye level: lean on that where the image is vague.
-      const model = upright
-        ? { upright: true, camHeight: this.cameraHeightMeters, camWeight: this.cameraHeightWeight }
-        : { upright: false, camWeight: 0 };
+      const model = this._model();
       {
         // From the biggest marker alone: its remembered (or default) orientation fixes the heading of the
         // field. With one marker this is all there is; with more it is just one more start.
@@ -1044,36 +1314,87 @@
       map.sizeCount++;
     }
 
-    // --- Smoothing ---
-    /**
-     * Rotation and the camera-space position of the visible markers' centroid are filtered separately and
-     * the translation is rebuilt from them, so smoothing never drags the course off the markers in view.
-     */
-    _smooth(meas, anchor, f, time) {
-      const dtMs = time - this._lastSolveTime;
-      if (!this.pose || dtMs > 500) {
-        this.pose = { R: meas.R.slice(), t: meas.t.slice() };
+    /** Remember how far each marker is off its planned place (at most 2% of the field); needs others to compare with. */
+    _learnPlaces(obs, shift, field) {
+      if (obs.length < 3) return;
+      const map = this.map;
+      const limit = 0.02 * Math.max(field.widthMeters, field.lengthMeters);
+      obs.forEach((o, k) => {
+        const old = map.shift[o.key] || [0, 0];
+        // Always pulled back a little toward the plan, so small biases cannot add up over time
+        const now = [old[0] * this.placeMemory + shift[k * 2], old[1] * this.placeMemory + shift[k * 2 + 1]];
+        const len = Math.hypot(now[0], now[1]);
+        map.shift[o.key] = len > limit ? [now[0] * limit / len, now[1] * limit / len] : now;
+        map.shiftCount[o.key] = (map.shiftCount[o.key] || 0) + 1;
+      });
+
+      // Only the placement errors relative to each other can be seen. Take out what all of them have in
+      // common (moved, turned, scaled), or the course as a whole would slowly wander off its place.
+      const plan = markerLayout(field), keys = Object.keys(map.shift);
+      let mx = 0, my = 0, dx = 0, dy = 0;
+      for (const k of keys) { mx += plan[k][0]; my += plan[k][1]; dx += map.shift[k][0]; dy += map.shift[k][1]; }
+      mx /= keys.length; my /= keys.length; dx /= keys.length; dy /= keys.length;
+      let rr = 0, turn = 0, grow = 0;
+      for (const k of keys) {
+        const x = plan[k][0] - mx, y = plan[k][1] - my, s = map.shift[k];
+        rr += x * x + y * y;
+        turn += x * s[1] - y * s[0];
+        grow += x * s[0] + y * s[1];
+      }
+      turn /= rr; grow /= rr;
+      for (const k of keys) {
+        const x = plan[k][0] - mx, y = plan[k][1] - my, s = map.shift[k];
+        map.shift[k] = [s[0] - dx - grow * x + turn * y, s[1] - dy - grow * y - turn * x];
+      }
+    }
+
+    // --- Motion filter ---
+    _predict(G, time) {
+      const flt = this._filter;
+      if (!flt) {
+        if (G && this.pose) this.pose = { R: orthonormalize(mul(G, this.pose.R)), t: mulVec(G, this.pose.t) };
         return;
       }
-      const dt = Math.max(0.005, Math.min(0.25, dtMs / 1000));
-      const P = this.pose;
-      const rp = mulVec(P.R, anchor), rm = mulVec(meas.R, anchor);
-      const aP = [rp[0] + P.t[0], rp[1] + P.t[1], rp[2] + P.t[2]];
-      const aM = [rm[0] + meas.t[0], rm[1] + meas.t[1], rm[2] + meas.t[2]];
+      const dt = Math.max(0.001, Math.min(0.25, (time - this._filterTime) / 1000));
+      this._filterTime = time;
+      // Without markers the last movement is continued only briefly, then the course stands still
+      if (time - this._lastSolveTime > 200) flt.vel.fill(0);
+      // Field meters per real meter: far from 1 for a scaled-down layout on a desk
+      const scale = Math.max(0.5, Math.min(200, (this.map.size || this.markerSizeMeters) / this.markerSizeMeters));
+      flt.predict(dt, G, { rot: this.rotAccel * DEG, pos: this.posAccel * scale / flt.unit });
+      this.pose = { R: flt.R.slice(), t: flt.t.slice() };
+    }
 
-      const angDeg = rotAngle(P.R, meas.R) / DEG;
-      const zP = Math.max(1e-6, aP[2]), zM = Math.max(1e-6, aM[2]);
-      const px = f * Math.hypot(aM[0] / zM - aP[0] / zP, aM[1] / zM - aP[1] / zP)
-        + 0.25 * f * Math.abs(zM - zP) / zM;
+    /** Brings the displayed pose in line with the markers; `follow` is false to start over from `solved`. */
+    _correct(obs, solved, f, follow, frame) {
+      const map = this.map;
+      // Corner noise: what the fit leaves unexplained (that includes markers that are not placed exactly)
+      this._fitRms = this._fitRms === null ? solved.rms : this._fitRms + 0.1 * (solved.rms - this._fitRms);
+      const least = this.cornerNoisePx * this._frameMaxDim / 1280;
+      const sigma = Math.max(least, Math.min(4 * least, this._fitRms / Math.SQRT2));
 
-      const alpha = (cutoff) => 1 - Math.exp(-2 * Math.PI * cutoff * dt);
-      const aR = alpha(this.rotMinCutoff + this.rotBeta * angDeg / dt);
-      const aT = alpha(this.posMinCutoff + this.posBeta * px / dt);
-
-      const R = slerp(P.R, meas.R, aR);
-      const a = [aP[0] + (aM[0] - aP[0]) * aT, aP[1] + (aM[1] - aP[1]) * aT, aP[2] + (aM[2] - aP[2]) * aT];
-      const ra = mulVec(R, anchor);
-      this.pose = { R, t: [a[0] - ra[0], a[1] - ra[1], a[2] - ra[2]] };
+      const W = (frame.field && frame.field.widthMeters) || 40;
+      const L = (frame.field && frame.field.lengthMeters) || 20;
+      if (follow && this._filter) {
+        // The angle of a marker and the marker size are known better the more often they were measured
+        const known = (count, first, floor) => Math.max(floor, first / Math.sqrt(1 + count));
+        const shift = this._filter.correct(obs, f, this._model(), {
+          size: map.size || this.markerSizeMeters,
+          yawSigma: obs.map(o => known(map.yawCount[o.key] || 0, 5 * DEG, 0.5 * DEG)),
+          sizeSigma: known(map.sizeCount, 0.05, 0.005),
+          placeSigma: obs.map(o => known(map.shiftCount[o.key] || 0, 0.005, 0.0005) * Math.max(W, L)),
+          sigma,
+          freeCost: solved.cost
+        });
+        if (shift) {
+          this._learnPlaces(obs, shift, { widthMeters: W, lengthMeters: L });
+          this.pose = { R: this._filter.R.slice(), t: this._filter.t.slice() };
+          return;
+        }
+      }
+      this._filter = new PoseFilter(solved, Math.max(W, L) / 2);
+      this._filterTime = frame.time;
+      this.pose = { R: solved.R.slice(), t: solved.t.slice() };
     }
 
     // --- Orientation sensor ---
@@ -1146,6 +1467,7 @@
 
   const api = {
     ArUcoFieldTracker,
+    PoseFilter,
     DeviceRotationSensor,
     markerLayout,
     ippeSquare,
