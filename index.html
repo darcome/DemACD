@@ -12,8 +12,8 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Outfit:wght@500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" integrity="sha512-iecdLmaskl7CVkqkXNQ/ZH/XLlvWZOJyj7Yy7tcenmpD1ypASozpmT/E0iPtmFIB46ZmdtAc9eNBvH0H/ZpiBw==" crossorigin="anonymous" referrerpolicy="no-referrer" />
   
-  <!-- Babylon.js 3D Engine CDN (fixed version; update the integrity hash together with it) -->
-  <script src="https://cdn.babylonjs.com/v9.40.0/babylon.js" integrity="sha384-mdnVsGJ6suVHrFvTeLjfryAQIDQon85SwJnFnIYop1mb0jmeURr46W+fUfFtBg41" crossorigin="anonymous"></script>
+  <!-- Babylon.js 3D Engine (local copy, see lib/) -->
+  <script src="lib/babylon-9.40.0.js"></script>
 
   <!-- App Stylesheets -->
   <link rel="stylesheet" href="css/main.css">
@@ -47,9 +47,8 @@
     };
   </script>
 
-  <!-- OpenCV Computer Vision WebAssembly Runtime (fixed version; docs.opencv.org sends no CORS headers, so an
-       integrity hash would keep the browser from loading it) -->
-  <script async src="https://docs.opencv.org/4.13.0/opencv.js" onload="onCvLoaded()"></script>
+  <!-- OpenCV Computer Vision WebAssembly Runtime (local copy, see lib/) -->
+  <script async src="lib/opencv-4.13.0.js" onload="onCvLoaded()"></script>
 </head>
 <body>
 
