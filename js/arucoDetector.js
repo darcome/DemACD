@@ -43,6 +43,8 @@ class ArucoCameraDetector {
     this._abortStart = null;
     this._ownsStream = false;
     this._lastErrorLog = 0;
+    this._frame = null;        // newest video frame reported by the browser: { time, used }
+    this._lastFrameTime = 0;
 
     // Keep the stage (video + 3D overlay) at exactly the video's aspect ratio inside its wrapper
     this.stage = document.getElementById('aruco-canvas-stage');
@@ -169,9 +171,28 @@ class ArucoCameraDetector {
     }
 
     this.isRunning = true;
+    this._watchFrames();
     if (!this.isPaused) {
       this._tick();
     }
+  }
+
+  /**
+   * Keeps track of when the camera delivers a new frame, where the browser can tell. The screen usually
+   * refreshes more often than the camera: analyzing a frame twice wastes time and makes the course move over
+   * a picture that stands still.
+   */
+  _watchFrames() {
+    this._frame = null;
+    if (typeof this.video.requestVideoFrameCallback !== 'function') return;
+    const token = this._startToken;
+    const onFrame = (now, info) => {
+      if (token !== this._startToken) return;
+      const captured = info && info.captureTime;
+      this._frame = { time: Math.abs(now - captured) < 1000 ? captured : now, used: false };
+      this.video.requestVideoFrameCallback(onFrame);
+    };
+    this.video.requestVideoFrameCallback(onFrame);
   }
 
   /** Pauses/resumes OpenCV frame processing without tearing down the camera stream. */
@@ -258,6 +279,14 @@ class ArucoCameraDetector {
     const w = video.videoWidth, h = video.videoHeight;
     if (video.readyState < 2 || !w || !h) return;
 
+    // Skip a frame that was already analyzed (unless the browser stopped reporting new ones)
+    const now = performance.now(), frame = this._frame;
+    if (frame && frame.used && now - frame.time < 500) return;
+    // When the picture was taken, always moving forward
+    const time = Math.max(this._lastFrameTime + 1, frame && !frame.used ? frame.time : now);
+    if (frame) frame.used = true;
+    this._lastFrameTime = time;
+
     if (w !== this.width || h !== this.height) {
       // First frame, or the stream changed size (e.g. the phone was rotated)
       this._releaseFrames();
@@ -301,7 +330,7 @@ class ArucoCameraDetector {
 
     // 3. Position + render the 3D course for exactly this frame
     if (this.onFrame) {
-      this.onFrame({ markers, width: w, height: h, time: performance.now() });
+      this.onFrame({ markers, width: w, height: h, time });
     }
 
     // 4. Outline what was detected

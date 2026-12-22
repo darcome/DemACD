@@ -12,8 +12,8 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Outfit:wght@500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" integrity="sha512-iecdLmaskl7CVkqkXNQ/ZH/XLlvWZOJyj7Yy7tcenmpD1ypASozpmT/E0iPtmFIB46ZmdtAc9eNBvH0H/ZpiBw==" crossorigin="anonymous" referrerpolicy="no-referrer" />
   
-  <!-- Babylon.js 3D Engine CDN -->
-  <script src="https://cdn.babylonjs.com/babylon.js"></script>
+  <!-- Babylon.js 3D Engine (local copy, see lib/) -->
+  <script src="lib/babylon-9.40.0.js"></script>
 
   <!-- App Stylesheets -->
   <link rel="stylesheet" href="css/main.css">
@@ -47,8 +47,8 @@
     };
   </script>
 
-  <!-- OpenCV 4.x Computer Vision WebAssembly Runtime -->
-  <script async src="https://docs.opencv.org/4.x/opencv.js" onload="onCvLoaded()"></script>
+  <!-- OpenCV Computer Vision WebAssembly Runtime (local copy, see lib/) -->
+  <script async src="lib/opencv-4.13.0.js" onload="onCvLoaded()"></script>
 </head>
 <body>
 
@@ -60,7 +60,7 @@
         <div class="brand-logo">
           <i class="fa-solid fa-dog"></i>
         </div>
-        <div class="brand-title">Agility Course Designer 1.15.0</div>
+        <div class="brand-title">Agility Course Designer 1.16.0</div>
       </div>
 
       <!-- 2D / 3D / ArUco View Mode Tab Switcher -->
