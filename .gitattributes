@@ -1,0 +1,2 @@
+# Third-party files: keep them byte-identical to the originals
+lib/** -text
