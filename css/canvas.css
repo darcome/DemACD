@@ -177,17 +177,6 @@
   box-shadow: 0 0 12px rgba(56, 189, 248, 0.4);
 }
 
-@media (max-width: 768px) {
-  .canvas-hud {
-    padding: 4px 8px;
-    gap: 6px;
-    max-width: 94vw;
-    flex-wrap: wrap;
-  }
-  .hud-info {
-    display: none;
-  }
-}
 
 /* Sidebar Floating Edge Collapse Buttons */
 .sidebar-edge-toggle {
@@ -230,4 +219,67 @@
   box-shadow: 0 0 14px rgba(56, 189, 248, 0.4);
 }
 
+.compact-only {
+  display: none;
+}
 
+/* Compact layout (phones, see main.css) */
+@media (max-width: 900px), (max-height: 500px) {
+  .compact-only {
+    display: flex;
+  }
+  .canvas-hud {
+    bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+    right: 8px;
+    padding: 4px 6px;
+    gap: 6px;
+    max-width: calc(100% - 16px);
+    flex-wrap: wrap;
+  }
+  .hud-info {
+    display: none;
+  }
+  .hud-btn {
+    min-height: 34px;
+  }
+  /* At the top it would cover the field, which fills the whole height here */
+  .scale-ruler-overlay {
+    top: auto;
+    bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+    left: 8px;
+    padding: 4px 10px;
+  }
+  .view-mode-tabs {
+    margin-left: 0;
+    padding: 2px;
+    gap: 2px;
+  }
+  .view-tab-btn {
+    padding: 0 10px;
+    height: 36px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  /* The edge buttons follow the drawer they open */
+  .sidebar-edge-toggle,
+  .sidebar-edge-toggle:hover {
+    top: 50%;
+    width: 36px;
+    height: 56px;
+    margin-top: -28px;
+    font-size: 15px;
+    transition: left 0.25s cubic-bezier(0.4, 0, 0.2, 1), right 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+  }
+  .app-main:has(.sidebar-palette:not(.collapsed)) .sidebar-edge-toggle.left {
+    left: var(--drawer-left);
+  }
+  .app-main:has(.property-panel:not(.collapsed)) .sidebar-edge-toggle.right {
+    right: var(--drawer-right);
+  }
+  /* An obstacle is selected: its properties are one tap away */
+  .sidebar-edge-toggle.right.has-selection {
+    background: var(--accent-blue);
+    color: #ffffff;
+  }
+}

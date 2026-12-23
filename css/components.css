@@ -462,7 +462,59 @@
   transform: scale(1.2);
 }
 
-
-
-
-
+/* Compact layout (phones, see main.css): the screen is about 330px high below the header */
+@media (max-width: 900px), (max-height: 500px) {
+  .palette-header {
+    display: none;
+  }
+  .category-tabs {
+    flex-wrap: nowrap;
+    flex-shrink: 0;
+    overflow-x: auto;
+    padding: 8px;
+    scrollbar-width: none;
+  }
+  .category-tabs::-webkit-scrollbar {
+    display: none;
+  }
+  .cat-tab {
+    flex-shrink: 0;
+    min-height: 34px;
+  }
+  .obstacle-grid {
+    padding: 8px 8px calc(8px + env(safe-area-inset-bottom, 0px));
+    gap: 6px;
+  }
+  .panel-header {
+    padding: 8px 12px;
+  }
+  .panel-section {
+    padding: 10px 12px;
+  }
+  .rot-quick-btn {
+    min-height: 34px;
+  }
+  .property-panel {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  .modal-dialog {
+    max-height: calc(100% - 16px);
+  }
+  .modal-header {
+    padding: 8px 16px;
+  }
+  .modal-header .close-modal-btn {
+    min-width: 36px;
+    min-height: 36px;
+  }
+  .modal-body {
+    padding: 12px 16px;
+    gap: 12px;
+  }
+  .modal-footer {
+    padding: 8px 16px;
+  }
+  .modal-footer button {
+    min-height: 36px;
+  }
+}

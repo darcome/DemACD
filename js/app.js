@@ -16,6 +16,15 @@
     REVERSE_RIGHT: 'rev_right'// Reverse / Backside wrap right (push right)
   };
 
+  // Phones and narrow windows: drawers, icon-only buttons, field fitted to the screen.
+  // Keep it in sync with the media queries of the compact layout in css/*.css.
+  const COMPACT_QUERY = window.matchMedia('(max-width: 900px), (max-height: 500px)');
+  const isCompactLayout = () => COMPACT_QUERY.matches;
+
+  // Touch: how far (in screen pixels) a finger may land from its target, and move before it starts a drag
+  const TOUCH_HIT_RADIUS_PX = 22;
+  const TOUCH_DRAG_THRESHOLD_PX = 8;
+
   const FIELD_SHAPES = {
     RECTANGLE: 'rectangle',
     L_SHAPE: 'l_shape',
@@ -1057,6 +1066,25 @@
 
   // --- 5. RENDERERS ---
 
+  /**
+   * On phones the whole field is shown at a small zoom, where labels drawn at field scale are unreadable:
+   * returns how much to enlarge them. To be called with the context in field space (not rotated).
+   */
+  function getLabelScale(ctx) {
+    if (!isCompactLayout()) return 1;
+    const zoom = ctx.getTransform().a / (window.devicePixelRatio || 1);
+    return Math.min(2.5, Math.max(1, 0.85 / zoom));
+  }
+
+  /** Enlarges what is drawn next around (x, y), so that labels stay readable */
+  function scaleLabelAround(ctx, x, y) {
+    const k = getLabelScale(ctx);
+    if (k === 1) return;
+    ctx.translate(x, y);
+    ctx.scale(k, k);
+    ctx.translate(-x, -y);
+  }
+
   class PathRenderer {
     static render(ctx, pathModel, obstacles, field, activeDrag = null) {
       if (!pathModel.showPath && !pathModel.showSequenceNumbers) return;
@@ -1128,6 +1156,7 @@
 
     static _renderDistancePill(ctx, px, py, text) {
       ctx.save();
+      scaleLabelAround(ctx, px, py);
       ctx.font = 'bold 10px sans-serif';
       const textMetrics = ctx.measureText(text);
       const padX = 7;
@@ -1234,6 +1263,7 @@
         const isDraggedSeq = isThisObsDragged && activeDrag.seq === seq;
 
         ctx.save();
+        scaleLabelAround(ctx, badgeX, badgeY);
         const baseRadius = 11;
         const badgeRadius = Math.max(baseRadius, 6 + seqStr.length * 2.5);
 
@@ -1665,6 +1695,10 @@
       this.panMouseStart = { x: 0, y: 0 }; this.lastMouse = { x: 0, y: 0 };
       this.isSpacePressed = false;
       this.isTouchPinching = false; this.touchPinchDist = 0; this.touchPinchCenter = { x: 0, y: 0 };
+      this.touchStart = null; this.touchMoved = false;
+      this.minZoom = 0.3;
+      // True while the view is the one set by fitToView (no pan / zoom since): it then follows the screen size
+      this.isViewFitted = false;
       this._rafRenderId = null;
 
       // Cached 2D HUD & scale ruler elements and last rendered values
@@ -1694,7 +1728,35 @@
       this.canvas.width = rect.width * dpr;
       this.canvas.height = rect.height * dpr;
       this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      if (this.isViewFitted) this.fitToView();
+      else this.render();
+    }
+    /** Centers the field and zooms so that it is entirely visible, with room for the axis labels */
+    fitToView() {
+      const width = this.canvas.clientWidth, height = this.canvas.clientHeight;
+      if (!width || !height) return;
+      const marginX = 24, marginY = 18;
+      const fieldW = this.field.toPixels(this.field.widthMeters);
+      const fieldH = this.field.toPixels(this.field.lengthMeters);
+      const fitZoom = Math.min((width - 2 * marginX) / fieldW, (height - 2 * marginY) / fieldH);
+      this.zoom = Math.min(Math.max(0.05, fitZoom), 4.0);
+      this.minZoom = Math.min(0.3, this.zoom);
+      this.panX = (width - fieldW * this.zoom) / 2;
+      this.panY = (height - fieldH * this.zoom) / 2;
+      this.isViewFitted = true;
       this.render();
+    }
+    /** Where new obstacles go: the center of the field or, on phones, of the part of it being looked at */
+    getInsertPoint() {
+      const { widthMeters, lengthMeters } = this.field;
+      const center = { x: widthMeters / 2, y: lengthMeters / 2 };
+      const rect = this.canvas.getBoundingClientRect();
+      if (!isCompactLayout() || this.isViewFitted || !rect.width) return center;
+      const pos = this.screenToField(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      return {
+        x: this.field.snap(Math.min(Math.max(pos.x, 0), widthMeters)),
+        y: this.field.snap(Math.min(Math.max(pos.y, 0), lengthMeters))
+      };
     }
     notifyCourseChanged() {
       if (typeof this.onCourseChange === 'function') {
@@ -1788,6 +1850,7 @@
       }
       this.syncHeaderToggles();
       this.clearSelection();
+      if (this.isViewFitted) this.fitToView();
       this.render();
       this.notifyCourseChanged();
     }
@@ -1926,7 +1989,10 @@
       }
 
       this.ctx.fillStyle = 'rgba(255, 255, 255, 0.65)';
-      this.ctx.font = '10px sans-serif';
+      const labelScale = getLabelScale(this.ctx);
+      this.ctx.font = `${10 * labelScale}px sans-serif`;
+      // Labels every 5 lines when they would not fit next to each other
+      const labelEvery = isCompactLayout() && this.field.toPixels(gridStep) < 18 * labelScale ? 5 : 1;
 
       this.ctx.textAlign = 'center';
       for (let i = 0; ; i++) {
@@ -1934,14 +2000,16 @@
         if (xM > wM + 1e-6) break;
         const xPx = this.field.toPixels(xM);
         const lbl = `${Number(xM.toFixed(2))}`;
+        if (i % labelEvery !== 0) continue;
         this.ctx.fillText(lbl, xPx, -6);
-        this.ctx.fillText(lbl, xPx, hPx + 14);
+        this.ctx.fillText(lbl, xPx, hPx + 4 + 10 * labelScale);
       }
 
       for (let i = 0; ; i++) {
         const yM = Math.round(i * gridStep * 1000) / 1000;
         if (yM > hM + 1e-6) break;
         const yPx = this.field.toPixels(yM);
+        if (i % labelEvery !== 0) continue;
         const lbl = `${Number(yM.toFixed(2))}`;
         this.ctx.textAlign = 'right';
         this.ctx.fillText(lbl, -6, yPx + 4);
@@ -2035,7 +2103,9 @@
       if (e.touches.length === 1) {
         this.isTouchPinching = false;
         const t = e.touches[0];
-        this._onMouseDown({ clientX: t.clientX, clientY: t.clientY, button: 0 });
+        this.touchStart = { x: t.clientX, y: t.clientY };
+        this.touchMoved = false;
+        this._onMouseDown({ clientX: t.clientX, clientY: t.clientY, button: 0, isTouch: true });
       } else if (e.touches.length === 2) {
         this.isTouchPinching = true;
         this.isMeasuring = false;
@@ -2068,6 +2138,12 @@
       if (e.cancelable) e.preventDefault();
       if (e.touches.length === 1 && !this.isTouchPinching) {
         const t = e.touches[0];
+        // A finger is never still: without a threshold, tapping an obstacle to select it would also move it
+        if (!this.touchMoved && this.touchStart &&
+            Math.hypot(t.clientX - this.touchStart.x, t.clientY - this.touchStart.y) < TOUCH_DRAG_THRESHOLD_PX) {
+          return;
+        }
+        this.touchMoved = true;
         this._onMouseMove({ clientX: t.clientX, clientY: t.clientY });
       } else if (e.touches.length === 2) {
         const t1 = e.touches[0];
@@ -2079,12 +2155,13 @@
         };
 
         if (this.touchPinchDist > 0) {
+          this.isViewFitted = false;
           this.panX += newCenter.x - this.touchPinchCenter.x;
           this.panY += newCenter.y - this.touchPinchCenter.y;
 
           const scaleChange = newDist / this.touchPinchDist;
           if (Math.abs(scaleChange - 1) > 0.005) {
-            const newZoom = Math.min(Math.max(0.3, this.zoom * scaleChange), 4.0);
+            const newZoom = Math.min(Math.max(this.minZoom, this.zoom * scaleChange), 4.0);
             const rect = this.canvas.getBoundingClientRect();
             const mX = newCenter.x - rect.left;
             const mY = newCenter.y - rect.top;
@@ -2143,6 +2220,65 @@
         }
       }
       return null;
+    }
+
+    /**
+     * Fingers are less precise than the mouse, and at a small zoom the targets are only a few pixels wide.
+     * Starts the interaction with the closest target within TOUCH_HIT_RADIUS_PX; returns false if there is none.
+     */
+    _grabNearestTouchTarget(pos) {
+      let best = null;
+      let bestDist = this.field.toMeters(TOUCH_HIT_RADIUS_PX / this.zoom);
+      const consider = (point, grab) => {
+        const d = distance(pos, point);
+        if (d < bestDist) {
+          bestDist = d;
+          best = grab;
+        }
+      };
+
+      if (this.selectedObstacles.length === 1) {
+        const obs = this.selectedObstacles[0];
+        consider(this._getRotationHandleWorldPos(obs), () => {
+          this.isRotating = true;
+          this.rotatingObs = obs;
+        });
+        if (obs.type === OBSTACLE_TYPES.TUNNEL || (typeof obs.type === 'string' && obs.type.startsWith('tunnel'))) {
+          obs.getTunnelWorldNodes().forEach((node, idx) => consider(node, () => {
+            this.isDraggingTunnelNode = true;
+            this.draggedTunnelObs = obs;
+            this.draggedTunnelNodeIdx = idx;
+          }));
+        }
+      }
+
+      this.obstacles.forEach(obs => {
+        consider(obs, () => {
+          if (!obs.isSelected) this.selectObstacle(obs);
+          this.isDragging = true;
+          this.dragStartPoint = pos;
+          this.dragInitialPositions = this.selectedObstacles.map(o => ({ obs: o, startX: o.x, startY: o.y }));
+        });
+        if (this.pathModel.showSequenceNumbers) {
+          obs.getSeqArray().forEach(seq => consider(obs.getBadgeWorldPosition(seq), () => {
+            this.isDraggingBadge = true;
+            this.draggedBadgeObs = obs;
+            this.draggedBadgeSeq = seq;
+            this.render();
+          }));
+        }
+      });
+
+      if (this.pathModel.showControlNodes) {
+        this.pathModel.getAllSegmentControlNodes(this.obstacles).forEach(node => consider(node, () => {
+          this.isDraggingPathNode = true;
+          this.draggedPathNode = node;
+        }));
+      }
+
+      if (!best) return false;
+      best();
+      return true;
     }
 
     _onMouseDown(e) {
@@ -2249,6 +2385,9 @@
         }
       }
 
+      // 4b. Touch: nothing exactly under the finger, take the closest target within reach
+      if (e.isTouch && this._grabNearestTouchTarget(pos)) return;
+
       // 5. Empty canvas space -> pan on drag, or clear selection on click
       if (e.button === 0) {
         this.isPanning = true;
@@ -2263,6 +2402,7 @@
       if (this.isPanning) {
         if (!this.panMoved && Math.hypot(e.clientX - this.panMouseStart.x, e.clientY - this.panMouseStart.y) > 3) {
           this.panMoved = true;
+          this.isViewFitted = false;
         }
         this.panX += e.clientX - this.lastMouse.x;
         this.panY += e.clientY - this.lastMouse.y;
@@ -2476,12 +2616,13 @@
     _onWheel(e) {
       e.preventDefault();
       const zoomFactor = e.deltaY < 0 ? 1.1 : 0.9;
-      const newZoom = Math.min(Math.max(0.3, this.zoom * zoomFactor), 4.0);
+      const newZoom = Math.min(Math.max(this.minZoom, this.zoom * zoomFactor), 4.0);
       const rect = this.canvas.getBoundingClientRect();
       const mX = e.clientX - rect.left, mY = e.clientY - rect.top;
       this.panX = mX - (mX - this.panX) * (newZoom / this.zoom);
       this.panY = mY - (mY - this.panY) * (newZoom / this.zoom);
       this.zoom = newZoom;
+      this.isViewFitted = false;
       this.requestRender();
     }
   }
@@ -2531,8 +2672,9 @@
       });
       this.container.querySelectorAll('.obstacle-card').forEach(card => {
         card.addEventListener('click', () => {
-          const obs = new Obstacle(card.dataset.type, this.field.widthMeters / 2, this.field.lengthMeters / 2);
-          this.canvasEngine.addObstacle(obs);
+          const { x, y } = this.canvasEngine.getInsertPoint();
+          this.canvasEngine.addObstacle(new Obstacle(card.dataset.type, x, y));
+          if (typeof this.onObstacleAdded === 'function') this.onObstacleAdded();
         });
       });
     }
@@ -3000,6 +3142,7 @@
           }
 
           this.historyManager.push(this.canvasEngine.getSnapshot());
+          if (this.canvasEngine.isViewFitted) this.canvasEngine.fitToView();
           this.canvasEngine.render();
           this.canvasEngine.notifyCourseChanged();
           this.hide(true);
@@ -3114,6 +3257,9 @@
 
   class AgilityApp {
     constructor() {
+      // Before the canvases: their resize listeners must measure the page at its new height
+      this._trackViewportHeight();
+
       this.field = new Field();
       this.pathModel = new CoursePath();
       this.historyManager = new HistoryManager();
@@ -3136,6 +3282,7 @@
       this.fieldModal = new FieldModal(document.getElementById('field-modal-container'), this.field, this.canvasEngine, this.historyManager);
       this.exportModal = new ExportModal(document.getElementById('export-modal-container'), this.canvasEngine, this.pathModel, this.historyManager);
 
+      this._bindMobileShell();
       this._bindHeaderActions();
       
       const defaultObstacles = [
@@ -3145,6 +3292,7 @@
         new Obstacle(OBSTACLE_TYPES.A_FRAME, 31, 10, { rotation: 45, seq: 4 })
       ];
       this.canvasEngine.setObstacles(defaultObstacles);
+      if (isCompactLayout()) this.canvasEngine.fitToView();
       this.historyManager.clear();
       this.historyManager.push(this.canvasEngine.getSnapshot());
     }
@@ -3278,8 +3426,8 @@
       const isLocked = !!(window.arucoFieldTracker && window.arucoFieldTracker.isLocked);
       btn.classList.toggle('locked', isLocked);
       btn.innerHTML = isLocked
-        ? '<i class="fa-solid fa-lock"></i> Anchor Locked'
-        : '<i class="fa-solid fa-anchor"></i> Lock Anchor';
+        ? '<i class="fa-solid fa-lock"></i> <span class="btn-label-text">Anchor Locked</span>'
+        : '<i class="fa-solid fa-anchor"></i> <span class="btn-label-text">Lock Anchor</span>';
       btn.title = isLocked
         ? 'Anchor locked: the course stays where it is and marker detections are ignored'
         : 'Lock the 3D course where it is now, ignoring the markers from then on';
@@ -3295,8 +3443,8 @@
       if (next) this.canvasEngine.loadSnapshot(next);
     }
 
-    _bindHeaderActions() {
-      // Dynamic Viewport Height (--dvh) fix for iOS Safari & mobile browsers
+    /** Dynamic Viewport Height (--dvh) fix for iOS Safari & mobile browsers */
+    _trackViewportHeight() {
       const updateViewportHeight = () => {
         const dvh = window.innerHeight * 0.01;
         document.documentElement.style.setProperty('--dvh', `${dvh}px`);
@@ -3304,7 +3452,55 @@
       window.addEventListener('resize', updateViewportHeight);
       window.addEventListener('orientationchange', updateViewportHeight);
       updateViewportHeight();
+    }
 
+    /**
+     * Full screen + landscape on touch devices. Browsers only allow locking the orientation in full screen and
+     * after a tap, and iPhones do not support it at all: there #rotate-overlay asks to turn the phone.
+     */
+    _bindMobileShell() {
+      const root = document.documentElement;
+      const btnFullscreen = document.getElementById('btn-fullscreen');
+      const btnRotate = document.getElementById('btn-rotate-landscape');
+      const overlay = document.getElementById('rotate-overlay');
+
+      const isTouch = window.matchMedia('(pointer: coarse)').matches;
+      const isInstalled = window.matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches ||
+        window.navigator.standalone === true;
+      const canFullscreen = isTouch && !!document.fullscreenEnabled && typeof root.requestFullscreen === 'function';
+      const canLock = typeof window.screen?.orientation?.lock === 'function';
+
+      const enterLandscape = async () => {
+        try {
+          if (!document.fullscreenElement) await root.requestFullscreen({ navigationUI: 'hide' });
+          if (canLock) await window.screen.orientation.lock('landscape');
+        } catch (err) {
+          // Refused by the browser or by the device: the app still works, the user turns the phone
+          console.warn('Landscape full screen not available:', err);
+        }
+      };
+
+      if (btnFullscreen) {
+        btnFullscreen.hidden = !canFullscreen || isInstalled;
+        btnFullscreen.addEventListener('click', () => {
+          // Leaving full screen also releases the orientation lock
+          if (document.fullscreenElement) document.exitFullscreen();
+          else enterLandscape();
+        });
+        document.addEventListener('fullscreenchange', () => {
+          const isFull = !!document.fullscreenElement;
+          btnFullscreen.innerHTML = `<i class="fa-solid ${isFull ? 'fa-compress' : 'fa-expand'}"></i>`;
+          btnFullscreen.title = isFull ? 'Exit full screen' : 'Full screen (landscape)';
+        });
+      }
+      if (btnRotate) {
+        btnRotate.hidden = !canFullscreen || !canLock;
+        btnRotate.addEventListener('click', enterLandscape);
+      }
+      document.getElementById('btn-rotate-dismiss')?.addEventListener('click', () => overlay?.classList.add('dismissed'));
+    }
+
+    _bindHeaderActions() {
       const undoBtn = document.getElementById('btn-undo');
       const redoBtn = document.getElementById('btn-redo');
       this.historyManager.setOnChange(({ canUndo, canRedo }) => {
@@ -3468,41 +3664,6 @@
       const btnToggleRight = document.getElementById('btn-toggle-right-sidebar');
       const sidebarBackdrop = document.getElementById('sidebar-backdrop');
 
-      const updateSidebarBackdrop = () => {
-        const isMobile = window.innerWidth <= 900;
-        const anyOpen = isMobile && (!leftSidebar?.classList.contains('collapsed') || !rightSidebar?.classList.contains('collapsed'));
-        sidebarBackdrop?.classList.toggle('active', !!anyOpen);
-      };
-
-      sidebarBackdrop?.addEventListener('click', () => {
-        leftSidebar?.classList.add('collapsed');
-        rightSidebar?.classList.add('collapsed');
-        if (btnToggleLeft) {
-          btnToggleLeft.innerHTML = '<i class="fa-solid fa-chevron-right"></i>';
-          btnToggleLeft.title = 'Expand Equipment Palette';
-        }
-        if (btnToggleRight) {
-          btnToggleRight.innerHTML = '<i class="fa-solid fa-chevron-left"></i>';
-          btnToggleRight.title = 'Expand Property Inspector';
-        }
-        updateSidebarBackdrop();
-        triggerCanvasResize();
-      });
-
-      // Auto-collapse sidebars on initial load if mobile/portrait
-      if (window.innerWidth <= 900) {
-        leftSidebar?.classList.add('collapsed');
-        rightSidebar?.classList.add('collapsed');
-        if (btnToggleLeft) {
-          btnToggleLeft.innerHTML = '<i class="fa-solid fa-chevron-right"></i>';
-          btnToggleLeft.title = 'Expand Equipment Palette';
-        }
-        if (btnToggleRight) {
-          btnToggleRight.innerHTML = '<i class="fa-solid fa-chevron-left"></i>';
-          btnToggleRight.title = 'Expand Property Inspector';
-        }
-      }
-
       const triggerCanvasResize = () => {
         setTimeout(() => {
           this.canvasEngine.resizeCanvas();
@@ -3510,25 +3671,62 @@
         }, 260);
       };
 
-      btnToggleLeft?.addEventListener('click', () => {
-        const isCollapsed = leftSidebar?.classList.toggle('collapsed');
-        if (btnToggleLeft) {
-          btnToggleLeft.innerHTML = isCollapsed ? '<i class="fa-solid fa-chevron-right"></i>' : '<i class="fa-solid fa-chevron-left"></i>';
-          btnToggleLeft.title = isCollapsed ? 'Expand Equipment Palette' : 'Collapse Equipment Palette';
-        }
-        updateSidebarBackdrop();
+      const updateSidebarButton = (sidebar, btn, name, collapsedIcons, expandedIcon) => {
+        if (!btn) return;
+        const isCollapsed = !!sidebar?.classList.contains('collapsed');
+        const icon = !isCollapsed ? expandedIcon : (isCompactLayout() ? collapsedIcons.compact : collapsedIcons.wide);
+        btn.innerHTML = `<i class="fa-solid ${icon}"></i>`;
+        btn.title = `${isCollapsed ? 'Expand' : 'Collapse'} ${name}`;
+      };
+
+      const updateSidebars = () => {
+        updateSidebarButton(leftSidebar, btnToggleLeft, 'Equipment Palette',
+          { compact: 'fa-plus', wide: 'fa-chevron-right' }, 'fa-chevron-left');
+        updateSidebarButton(rightSidebar, btnToggleRight, 'Property Inspector',
+          { compact: 'fa-sliders', wide: 'fa-chevron-left' }, 'fa-chevron-right');
+        const anyOpen = !leftSidebar?.classList.contains('collapsed') || !rightSidebar?.classList.contains('collapsed');
+        sidebarBackdrop?.classList.toggle('active', isCompactLayout() && anyOpen);
+      };
+
+      const collapseSidebars = () => {
+        leftSidebar?.classList.add('collapsed');
+        rightSidebar?.classList.add('collapsed');
+        updateSidebars();
         triggerCanvasResize();
+      };
+
+      const toggleSidebar = (sidebar, other) => {
+        const isCollapsed = sidebar?.classList.toggle('collapsed');
+        // Phones have room for one drawer at a time
+        if (!isCollapsed && isCompactLayout()) other?.classList.add('collapsed');
+        updateSidebars();
+        triggerCanvasResize();
+      };
+
+      sidebarBackdrop?.addEventListener('click', collapseSidebars);
+      btnToggleLeft?.addEventListener('click', () => toggleSidebar(leftSidebar, rightSidebar));
+      btnToggleRight?.addEventListener('click', () => toggleSidebar(rightSidebar, leftSidebar));
+
+      // In the compact layout the sidebars are drawers over the field: they start closed
+      if (isCompactLayout()) collapseSidebars();
+      COMPACT_QUERY.addEventListener('change', () => {
+        if (isCompactLayout()) collapseSidebars();
+        else updateSidebars();
       });
 
-      btnToggleRight?.addEventListener('click', () => {
-        const isCollapsed = rightSidebar?.classList.toggle('collapsed');
-        if (btnToggleRight) {
-          btnToggleRight.innerHTML = isCollapsed ? '<i class="fa-solid fa-chevron-left"></i>' : '<i class="fa-solid fa-chevron-right"></i>';
-          btnToggleRight.title = isCollapsed ? 'Expand Property Inspector' : 'Collapse Property Inspector';
-        }
-        updateSidebarBackdrop();
-        triggerCanvasResize();
-      });
+      // Uncover the field, so that the new obstacle can be dragged into place
+      this.toolbar.onObstacleAdded = () => {
+        if (isCompactLayout()) collapseSidebars();
+      };
+
+      const onSelectionChange = this.canvasEngine.onSelectionChange;
+      this.canvasEngine.onSelectionChange = selection => {
+        if (typeof onSelectionChange === 'function') onSelectionChange(selection);
+        btnToggleRight?.classList.toggle('has-selection', selection.length === 1);
+      };
+
+      document.getElementById('btn-fit-view')?.addEventListener('click', () => this.canvasEngine.fitToView());
+
       document.getElementById('btn-clear')?.addEventListener('click', () => {
         if (confirm('Clear canvas obstacles?')) {
           this.canvasEngine.clearSelection();
