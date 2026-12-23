@@ -39,6 +39,10 @@
   padding: 0;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 html, body {
   font-family: var(--font-body);
   background-color: var(--bg-dark);
@@ -348,7 +352,9 @@ button {
   }
 }
 
-@media (max-width: 900px) {
+/* Compact layout: phones (in landscape they can be wider than 900px, but never taller than 500px) and
+   narrow windows. Keep this query in sync with COMPACT_QUERY in js/app.js. */
+@media (max-width: 900px), (max-height: 500px) {
   .sidebar-palette {
     position: absolute;
     top: 0;
@@ -389,9 +395,118 @@ button {
     margin-right: 0;
   }
 
-  .sidebar-edge-toggle {
-    width: 32px;
-    height: 52px;
+  .app-main {
+    --drawer-left: min(290px, 85vw);
+    --drawer-right: min(310px, 85vw);
+  }
+
+  /* Nothing under the notch / rounded corners, in either landscape direction */
+  #app-root {
+    padding-left: env(safe-area-inset-left, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
+  }
+
+  .app-header {
+    height: 46px;
+    min-height: 46px;
+    padding: 0 8px;
+    gap: 6px;
+  }
+  .brand-title,
+  .btn-label-text {
+    display: none;
+  }
+  .brand-section {
+    gap: 0;
+  }
+  .brand-logo {
+    width: 30px;
+    height: 30px;
+    font-size: 16px;
+  }
+  .header-actions {
+    gap: 4px;
+  }
+  .header-group {
+    padding: 2px;
+    gap: 2px;
+  }
+  .header-actions > *,
+  .header-group > * {
+    flex-shrink: 0;
+  }
+  .header-actions .icon-btn,
+  .header-actions .sec-btn,
+  .header-actions .pri-btn {
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    font-size: 14px;
+  }
+}
+
+/* Smallest phones: the logo makes room for the last buttons of the header */
+@media (max-width: 720px) {
+  .brand-section {
+    display: none;
+  }
+}
+
+/* Upright phone: ask to rotate */
+.rotate-overlay {
+  display: none;
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  padding: 32px;
+  text-align: center;
+  background: var(--bg-dark);
+}
+
+.rotate-overlay h2 {
+  font-family: var(--font-heading);
+  font-size: 22px;
+}
+
+.rotate-overlay p {
+  max-width: 320px;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.rotate-overlay .pri-btn,
+.rotate-overlay .sec-btn {
+  min-height: 44px;
+  padding: 8px 18px;
+  font-size: 14px;
+}
+
+.rotate-overlay-icon {
+  font-size: 64px;
+  color: var(--accent-blue);
+  animation: rotate-hint 2.4s ease-in-out infinite;
+}
+
+@keyframes rotate-hint {
+  0%, 25% { transform: rotate(0deg); }
+  60%, 100% { transform: rotate(-90deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rotate-overlay-icon {
+    animation: none;
+    transform: rotate(-90deg);
+  }
+}
+
+@media (orientation: portrait) and (max-width: 600px) and (pointer: coarse) {
+  .rotate-overlay:not(.dismissed) {
+    display: flex;
   }
 }
 
@@ -405,9 +520,6 @@ button {
   .view-tab-btn {
     padding: 6px 8px;
     font-size: 12px;
-  }
-  .btn-label-text {
-    display: none;
   }
 }
 

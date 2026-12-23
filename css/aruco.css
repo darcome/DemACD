@@ -894,7 +894,8 @@
   }
 }
 
-@media (max-width: 900px) {
+/* Compact layout (phones, see main.css) */
+@media (max-width: 900px), (max-height: 500px) {
   .aruco-workspace-layout {
     position: relative;
   }
@@ -927,19 +928,76 @@
     transform: translateX(0);
   }
   .aruco-camera-hud {
-    max-width: 96vw;
+    bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+    width: max-content;
+    max-width: calc(100% - 16px);
     flex-wrap: wrap;
     gap: 6px;
-    padding: 6px 10px;
+    padding: 4px 8px;
   }
   .aruco-hud-btn {
-    padding: 6px 10px;
+    min-width: 36px;
+    height: 36px;
+    padding: 0 10px;
     font-size: 12px;
   }
+  .aruco-hud-divider {
+    display: none;
+  }
+  .aruco-status-badge {
+    padding: 4px 6px;
+    font-size: 9px;
+    letter-spacing: 0;
+  }
   .aruco-select-device {
-    max-width: 130px;
+    max-width: 90px;
+    height: 36px;
     font-size: 11px;
     padding: 4px 6px;
+  }
+  .aruco-camera-meta-overlay {
+    top: 8px;
+    left: 8px;
+    gap: 4px;
+  }
+  .aruco-meta-pill {
+    padding: 2px 8px;
+    font-size: 10px;
+  }
+  .aruco-mobile-sidebar-toggle {
+    top: 8px;
+    right: 8px;
+  }
+  .aruco-camera-placeholder {
+    top: 40%;
+    gap: 8px;
+  }
+  .aruco-placeholder-icon {
+    width: 52px;
+    height: 52px;
+    font-size: 22px;
+  }
+  .aruco-placeholder-sub {
+    width: 300px;
+    font-size: 12px;
+  }
+  .aruco-sidebar-header {
+    padding: 8px 12px;
+  }
+  .aruco-icon-btn {
+    width: 36px;
+    height: 36px;
+  }
+  .aruco-settings-modal {
+    max-height: calc(100% - 16px);
+  }
+  .aruco-modal-header,
+  .aruco-modal-footer {
+    padding: 8px 16px;
+  }
+  .aruco-modal-body {
+    max-height: none;
+    min-height: 0;
   }
   .aruco-ground-slider-wrap {
     padding: 3px 8px;
